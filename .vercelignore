@@ -1,0 +1,4 @@
+.env
+.env.*
+.npm-cache/
+node_modules/

@@ -1,0 +1,10 @@
+/android/
+node_modules/
+.npm-cache/
+.expo/
+dist/
+.env
+*.log
+credentials.json
+*.jks
+*.keystore
