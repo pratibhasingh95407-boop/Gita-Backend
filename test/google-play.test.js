@@ -3,7 +3,7 @@ import {generateKeyPairSync} from 'node:crypto';
 import {test} from 'node:test';
 import {registerGooglePlay} from '../src/google-play.js';
 
-test('Google Play grants each purchased pass once to its bound account',async t => {
+test('Google Play tracks subscription renewals and revocations for the bound account',async t => {
   const handlers = new Map();
   const register = (path,_auth,handler) => handlers.set(path,handler);
   const user = {_id:'reader',firebaseUid:'firebase-reader'};
@@ -19,7 +19,7 @@ test('Google Play grants each purchased pass once to its bound account',async t 
     async updateOne(filter,update,options) {
       const row = await this.findOne(filter);
       if (row && update.$set) Object.assign(row,update.$set);
-      else if (!row && options?.upsert) records.set(filter._id,{...filter,...update.$setOnInsert});
+      else if (!row && options?.upsert) records.set(filter._id,{...filter,...update.$set});
     }
   };
   registerGooglePlay({get:register,post:register},{
@@ -32,19 +32,22 @@ test('Google Play grants each purchased pass once to its bound account',async t 
   const res = {set:() => res,json:value => {body = value;}};
   handlers.get('/billing/google-play')({user},res);
   const config = body;
-  const purchasedAt = Date.now()-1000;
+  const expiry = new Date(Date.now()+3600000);
   const purchases = new Map(['weekly','monthly'].map(productId => [productId,{
-    productId,obfuscatedExternalAccountId:config.accountId,purchaseState:0,consumptionState:0,
-    purchaseTimeMillis:String(purchasedAt)
+    externalAccountIdentifiers:{obfuscatedExternalAccountId:config.accountId},
+    subscriptionState:'SUBSCRIPTION_STATE_ACTIVE',acknowledgementState:'ACKNOWLEDGEMENT_STATE_PENDING',
+    lineItems:[{productId,expiryTime:expiry.toISOString()}]
   }]));
-  let consumeCalls = 0;
+  let acknowledgeCalls = 0;
   t.mock.method(globalThis,'fetch',async (url,{method}) => {
     if (url==='https://oauth2.googleapis.com/token') return Response.json({access_token:'test',expires_in:3600});
-    const productId = new URL(url).pathname.split('/').at(-3);
+    const path = new URL(url).pathname;
+    assert.match(path,method==='POST' ? /\/purchases\/subscriptions\// : /\/purchases\/subscriptionsv2\/tokens\//);
+    const productId = path.split('/').at(-1).split('-token')[0];
     const purchase = purchases.get(productId);
     if (method==='POST') {
-      consumeCalls++;
-      purchase.consumptionState = 1;
+      acknowledgeCalls++;
+      purchase.acknowledgementState = 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED';
       return new Response(null,{status:204});
     }
     return Response.json(purchase);
@@ -55,19 +58,24 @@ test('Google Play grants each purchased pass once to its bound account',async t 
     return body;
   };
   await assert.rejects(verify('weekly',other),{status:403});
-  purchases.get('weekly').purchaseState = 2;
+  purchases.get('weekly').subscriptionState = 'SUBSCRIPTION_STATE_PENDING';
   await assert.rejects(verify('weekly'),{status:409});
   assert.equal(records.size,0);
-  purchases.get('weekly').purchaseState = 0;
+  purchases.get('weekly').subscriptionState = 'SUBSCRIPTION_STATE_ACTIVE';
   const weekly = await verify('weekly');
-  assert.equal(weekly.expiresAt.getTime(),purchasedAt+7*86400000);
+  assert.equal(weekly.expiresAt.getTime(),expiry.getTime());
   assert.deepEqual(await verify('weekly'),weekly);
-  assert.equal(consumeCalls,1);
+  assert.equal(acknowledgeCalls,1);
   const monthly = await verify('monthly');
-  assert.equal(monthly.expiresAt.getTime(),purchasedAt+30*86400000);
-  assert.equal(consumeCalls,2);
+  assert.equal(monthly.expiresAt.getTime(),expiry.getTime());
+  assert.equal(acknowledgeCalls,2);
   assert.equal(records.size,2);
-  purchases.get('weekly').purchaseState = 1;
+  const renewal = new Date(expiry.getTime()+86400000);
+  purchases.get('weekly').lineItems[0].expiryTime = renewal.toISOString();
+  purchases.get('weekly').subscriptionState = 'SUBSCRIPTION_STATE_CANCELED';
+  assert.equal((await verify('weekly')).expiresAt.getTime(),renewal.getTime());
+  assert.equal(acknowledgeCalls,2);
+  purchases.get('weekly').subscriptionState = 'SUBSCRIPTION_STATE_EXPIRED';
   await assert.rejects(verify('weekly'),{status:400});
   assert.equal([...records.values()].find(row => row.productId==='weekly').active,false);
 });

@@ -231,8 +231,9 @@ async function auth(req,_res,next) {
   if (!req.user) throw fail(401,'Account unavailable.');
   next();
 }
-registerGooglePlay(app,{env,auth,fail,userCollection});
+const refreshPlaySubscriptions = registerGooglePlay(app,{env,auth,fail,userCollection});
 async function paidPass(userId,now) {
+  await refreshPlaySubscriptions({_id:userId},now);
   const [existing,play] = await Promise.all([
     userCollection('entitlements').findOne({_id:userId,active:true,expiresAt:{$gt:now}}),
     userCollection('playPasses').findOne({userId,active:true,expiresAt:{$gt:now}},{sort:{planDays:-1,expiresAt:-1}})

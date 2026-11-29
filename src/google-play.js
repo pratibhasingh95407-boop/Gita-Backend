@@ -42,53 +42,69 @@ export function registerGooglePlay(app,{env,auth,fail,userCollection}) {
     res.set('Cache-Control','no-store').json({products,accountId:accountId(req.user)});
   });
 
+  async function subscription(purchaseToken) {
+    const response = await publisher('/purchases/subscriptionsv2/tokens/'+encodeURIComponent(purchaseToken));
+    if ([400,404,410].includes(response.status)) return null;
+    if (!response.ok) throw fail(502,'Google Play could not verify this subscription. Try again.');
+    return response.json();
+  }
+
+  async function sync(user,productId,purchaseToken) {
+    const planDays = productId===products.weekly ? 7 : productId===products.monthly ? 30 : 0;
+    if (!planDays) throw fail(400,'This Google Play subscription is unavailable.');
+    const checkedAt = new Date();
+    const _id = createHash('sha256').update(purchaseToken).digest('hex');
+    const passes = userCollection('playPasses');
+    const filter = {_id,userId:user._id,productId};
+    const purchase = await subscription(purchaseToken);
+    if (purchase && purchase.externalAccountIdentifiers?.obfuscatedExternalAccountId!==accountId(user)) {
+      throw fail(403,'This subscription belongs to a different Bhagwad Gita account.');
+    }
+    if (purchase?.subscriptionState==='SUBSCRIPTION_STATE_PENDING') {
+      throw fail(409,'Your Google Play payment is pending.');
+    }
+    const expiries = (purchase?.lineItems ?? []).filter(item => item.productId===productId)
+      .map(item => Date.parse(item.expiryTime)).filter(Number.isFinite);
+    const expiresAt = new Date(Math.max(0,...expiries));
+    const active = expiresAt>checkedAt && [
+      'SUBSCRIPTION_STATE_ACTIVE','SUBSCRIPTION_STATE_IN_GRACE_PERIOD','SUBSCRIPTION_STATE_CANCELED'
+    ].includes(purchase?.subscriptionState);
+    const current = {...filter,$or:[{checkedAt:{$exists:false}},{checkedAt:{$lte:checkedAt}}]};
+    if (!active) {
+      await passes.updateOne(current,{$set:{active:false,checkedAt}});
+      throw fail(400,'This Google Play subscription does not currently grant access.');
+    }
+
+    if (purchase.acknowledgementState!=='ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED') {
+      const path = '/purchases/subscriptions/'+encodeURIComponent(productId)+'/tokens/'+encodeURIComponent(purchaseToken);
+      const acknowledged = await publisher(path+':acknowledge','POST');
+      if (!acknowledged.ok &&
+        (await subscription(purchaseToken))?.acknowledgementState!=='ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED') {
+        throw fail(502,'Google Play could not confirm your subscription. Restore purchases to retry.');
+      }
+    }
+
+    await passes.updateOne(current,{$set:{planDays,expiresAt,active,checkedAt,purchaseToken}},{upsert:true}).catch(error => {
+      if (error.code!==11000) throw error;
+    });
+    const saved = await passes.findOne(filter);
+    if (!saved?.active) throw fail(409,'This subscription cannot currently be applied to your account.');
+    return {expiresAt:saved.expiresAt,planDays:saved.planDays};
+  }
+
   app.post('/billing/google-play/verify',auth,async (req,res) => {
     requireBillingAccount(req);
     const {productId,purchaseToken} = purchaseInput.parse(req.body);
-    const planDays = productId===products.weekly ? 7 : productId===products.monthly ? 30 : 0;
-    if (!planDays) throw fail(400,'This Google Play product is unavailable.');
-    const path = '/purchases/products/'+encodeURIComponent(productId)+'/tokens/'+encodeURIComponent(purchaseToken);
-    const response = await publisher(path);
-    if ([400,404,410].includes(response.status)) throw fail(400,'Google Play could not find this purchase.');
-    if (!response.ok) throw fail(502,'Google Play could not verify this purchase. Try again.');
-    const purchase = await response.json();
-    if (purchase.obfuscatedExternalAccountId!==accountId(req.user)) {
-      throw fail(403,'This purchase belongs to a different Bhagwad Gita account.');
-    }
-    const _id = createHash('sha256').update(purchaseToken).digest('hex');
-    const passes = userCollection('playPasses');
-    const filter = {_id,userId:req.user._id,productId};
-    if (purchase.purchaseState===2) throw fail(409,'Your Google Play payment is pending.');
-    if (purchase.purchaseState===1 || purchase.refundableQuantity===0) {
-      await passes.updateOne(filter,{$set:{active:false}});
-      throw fail(400,'This Google Play purchase was canceled or refunded.');
-    }
-    if (purchase.purchaseState!==0 || (purchase.quantity ?? 1)!==1 ||
-      (purchase.productId && purchase.productId!==productId) ||
-      ![0,1].includes(purchase.consumptionState)) {
-      throw fail(400,'This Google Play purchase is invalid or has been refunded.');
-    }
-    const purchasedAt = Number(purchase.purchaseTimeMillis);
-    if (!Number.isSafeInteger(purchasedAt) || purchasedAt<=0 || purchasedAt>Date.now()+60000) {
-      throw fail(502,'Google Play returned an invalid purchase date.');
-    }
-    const expiresAt = new Date(purchasedAt+planDays*86400000);
-    if (purchase.consumptionState===0) {
-      await passes.updateOne(filter,{$setOnInsert:{planDays,expiresAt}},{upsert:true}).catch(error => {
-        if (error.code!==11000) throw error;
-      });
-    }
-    if (!await passes.findOne(filter)) throw fail(409,'This purchase cannot be applied to your account.');
-    if (purchase.consumptionState===0) {
-      const consumed = await publisher(path+':consume','POST');
-      if (!consumed.ok) {
-        const retry = await publisher(path);
-        if (!retry.ok || (await retry.json()).consumptionState!==1) {
-          throw fail(502,'Google Play could not finalize your purchase. Restore purchases to retry.');
-        }
-      }
-    }
-    await passes.updateOne(filter,{$set:{active:true}});
-    res.set('Cache-Control','no-store').json({expiresAt,planDays});
+    const access = await sync(req.user,productId,purchaseToken);
+    res.set('Cache-Control','no-store').json(access);
   });
+
+  return async function refreshSubscriptions(user,now) {
+    if (!configured) return;
+    const stale = await userCollection('playPasses').find({
+      userId:user._id,productId:{$in:Object.values(products)},purchaseToken:{$exists:true},
+      checkedAt:{$lt:new Date(now.getTime()-5*60000)}
+    }).sort({checkedAt:1}).limit(4).toArray();
+    await Promise.allSettled(stale.map(({productId,purchaseToken}) => sync(user,productId,purchaseToken)));
+  };
 }
