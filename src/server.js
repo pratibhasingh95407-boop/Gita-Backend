@@ -15,6 +15,7 @@ import {z} from 'zod';
 import {chapterCounts,dayKey,languages,plans,practices} from './content.js';
 import {normalizeEdition,validateCorpus} from './corpus.js';
 import {registerCommunity} from './community.js';
+import {registerGooglePlay} from './google-play.js';
 import verseData from '../data/verse.json' with {type:'json'};
 import translationsByVerse from '../data/translations.json' with {type:'json'};
 import hindiGroups from '../data/hindi-verse-groups.json' with {type:'json'};
@@ -192,7 +193,7 @@ app.post(['/auth/firebase','/auth/google'],rateLimit({windowMs:60000,limit:15}),
     throw fail(403,'Sign in with a Google account.');
   }
   await userCollection('users').updateOne({_id:googleId},
-    {$set:{name:account.name || 'Reader',firebaseUid:account.uid},$setOnInsert:{language:'en'}},{upsert:true});
+    {$set:{name:account.name || 'Reader',firebaseUid:account.uid},$setOnInsert:{language:'hi'}},{upsert:true});
   res.set('Cache-Control','no-store').json({token:await signSession(googleId,'1d')});
 });
 function signSession(id,ttl) {
@@ -230,13 +231,23 @@ async function auth(req,_res,next) {
   if (!req.user) throw fail(401,'Account unavailable.');
   next();
 }
+registerGooglePlay(app,{env,auth,fail,userCollection});
+async function paidPass(userId,now) {
+  const [existing,play] = await Promise.all([
+    userCollection('entitlements').findOne({_id:userId,active:true,expiresAt:{$gt:now}}),
+    userCollection('playPasses').findOne({userId,active:true,expiresAt:{$gt:now}},{sort:{planDays:-1,expiresAt:-1}})
+  ]);
+  if (!play || existing?.planDays===30 && play.planDays===7) return existing;
+  if (existing && existing.planDays===play.planDays && existing.expiresAt>play.expiresAt) return existing;
+  return play;
+}
 async function accountAccess(user,previewEndsAt) {
   const now = new Date();
   if (previewEndsAt) return {status:'preview',expiresAt:previewEndsAt,serverTime:now};
   if ([previewUser,mobilePreviewUser].includes(user._id) && !(user.trialExpiresAt>now)) {
     return {status:'eligible',trialRequiresGoogle:true,serverTime:now};
   }
-  const paid = await userCollection('entitlements').findOne({_id:user._id,active:true,expiresAt:{$gt:now}});
+  const paid = await paidPass(user._id,now);
   if (paid) return {status:'paid',expiresAt:paid.expiresAt,serverTime:now,planDays:paid.planDays===30 ? 30 : 7};
   if (!user.trialStartedAt) return {status:'eligible',serverTime:now};
   if (user.trialExpiresAt > now) return {status:'trial',expiresAt:user.trialExpiresAt,serverTime:now};
@@ -405,7 +416,7 @@ app.post('/chat',auth,requireAccess,async (req,res) => {
   const userId = req.user._id;
   const usage = userCollection('ai_usage');
   const usageId = userId + ':' + dayKey();
-  const premium = await userCollection('entitlements').findOne({_id:userId,expiresAt:{$gt:new Date()},active:true});
+  const premium = await paidPass(userId,new Date());
   const limit = premium ? number('PREMIUM_TEXT_DAILY',100) : number('FREE_TEXT_DAILY',5);
   await usage.updateOne({_id:usageId},{$setOnInsert:{userId,requests:0}},{upsert:true});
   const reservation = await usage.updateOne({_id:usageId,requests:{$lt:limit}},{$inc:{requests:1}});
